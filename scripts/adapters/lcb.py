@@ -198,6 +198,10 @@ def run_phases(problems: list[dict], args: LcbArgs, tally: harness.Tally, extra:
     # they must not be scored, and they must not count as generated.
     wanted = {str(problem["question_id"]) for problem in problems}
     done = {qid: record for qid, record in done.items() if qid in wanted}
+    # Cases banked by an earlier process never pass through the tally, so a run that only
+    # rescored them reported 0 items and a verdict of "not run" beside a real score. Tokens and
+    # seconds stay fresh-only: folding banked tokens in without their time would inflate tok/s.
+    tally.items = len(done)
     passed, score_error = score(problems, done, args)
     count_scored(problems, passed, tally)
     if score_error and any(record.get("code") for record in done.values()):

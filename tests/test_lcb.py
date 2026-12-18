@@ -134,6 +134,18 @@ class ResumeTest(LegTest):
         self.assertEqual(block["ungenerated"], 0)
         self.assertEqual(block["scored"], 2)
 
+    def test_a_rescore_of_banked_generations_is_not_reported_as_not_run(self):
+        os.makedirs(self.out)
+        partial = os.path.join(self.out, "m-lcb.partial.jsonl")
+        with open(partial, "w") as handle:
+            handle.write(json.dumps({"question_id": "q1", "code": "PASS_ME"}) + "\n")
+            handle.write(json.dumps({"question_id": "q2", "code": "PASS_ME"}) + "\n")
+        block = self.run_leg()
+        self.assertEqual(block["items"], 2)
+        self.assertEqual(block["scored"], 2)
+        self.assertEqual(block["status"], "pass")
+        self.assertEqual(block["tokens"], 0)
+
     def test_the_limit_flag_bounds_generation(self):
         block = self.run_leg("--limit", "1")
         self.assertEqual(len(self.stub.seen), 1)
