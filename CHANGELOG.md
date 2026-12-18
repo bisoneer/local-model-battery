@@ -64,6 +64,17 @@
 - An answer sympy cannot read is wrong, not fatal. `PARSE_ERRORS` names every sympy error family
   seen on real saved answers (`SympifyError`, `TokenError`, `BasePolynomialError`, ...), and each hit
   is logged. One unreadable answer once ended a leg after 102 of 500 cases.
+- **LCB ran the wrong size and the wrong clock.** `leg_command` never passed the plan's item count
+  or wall clock, so a leg planned for 100 problems generated all 175 and stopped at the adapter's
+  8 h default before scoring. `BOUNDED_LEGS` now puts `--limit` and `--max-hours` on the command.
+  Generations in the partial from a wider run are no longer scored or counted as generated.
+- **LCB scoring had never run on a real leg, and failed three ways.** The worker unpacked three
+  argv values where the scorer passes two. The scorer passed a relative path to a worker running in
+  another working directory. A rescore of banked generations reported 0 items and the verdict "not
+  run" beside a real score. Rescoring saved generations needs no regeneration.
+- **hermesagent20 could not reach the engine from its sandbox**, so every scenario read as a
+  connection refusal. `scripts/tools/endpoint_bridge.py` forwards the container-visible address to
+  the engine's loopback port. `benchlocal-cli` is now resolved, not hardcoded to one host's path.
 
 ### Removed
 - The v1 writing scoring toolchain from 2.0.0: `scripts/build_scoring_corpus.py`,
