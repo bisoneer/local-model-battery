@@ -69,6 +69,13 @@ STOP_GRACE_S = 10.0
 # between. For all of them silence is health; their budgets are the runaway bound.
 VERIFY_EXEMPT = frozenset({"lcb", "ifeval", "ifbench", "toolbench", "hermesagent20"})
 
+# Legs whose adapter loads a bigger pool than the standard counts and keeps its own wall clock.
+# The plan counts leg.items and budgets budget_s, and the adapter knows neither: left alone it
+# generates the whole dataset (175 problems against a declared 100) and quits at its own default
+# hours. The catalog cannot carry these, since the standard's md5 is part of a run's identity,
+# so the command line does.
+BOUNDED_LEGS = frozenset({"lcb"})
+
 
 class ProgressWatch(NamedTuple):
     """A leg's progress check: what it has written, and when to look.
@@ -204,6 +211,18 @@ def _skipped_blocks(plan: RunPlan, root: str) -> dict:
     return blocks
 
 
+def adapter_bounds(planned) -> list[str]:
+    """The item count and wall clock the plan decided, for a leg whose adapter would not know."""
+    if planned.leg.id not in BOUNDED_LEGS:
+        return []
+    bounds: list[str] = []
+    if planned.leg.items > 0:
+        bounds += ["--limit", str(planned.leg.items)]
+    if planned.budget_s > 0:
+        bounds += ["--max-hours", f"{planned.budget_s / 3600:.2f}"]
+    return bounds
+
+
 def leg_command(planned, args: argparse.Namespace, out_dir: Path, root: str,
                 model: str) -> list[str]:
     """The exact command line one leg runs under: every knob the plan decided shows up here."""
@@ -220,6 +239,7 @@ def leg_command(planned, args: argparse.Namespace, out_dir: Path, root: str,
         command += ["--data", str(Path(root) / planned.leg.data)]
     if "judge_endpoint" in planned.leg.prereqs and args.judge_model:
         command += ["--judge-model", args.judge_model, "--judge-endpoint", args.judge_endpoint]
+    command += adapter_bounds(planned)
     command += list(planned.extra_args)
     return command
 

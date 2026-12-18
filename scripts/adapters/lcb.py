@@ -194,6 +194,10 @@ def run_phases(problems: list[dict], args: LcbArgs, tally: harness.Tally, extra:
     """Generate, score, and fold both phases into the tally and the extra block."""
     done, stop = generate(problems, load_helpers(args.src), harness.leg_config(args),
                           args, tally)
+    # The partial can hold generations from a wider run. They are not this run's problems:
+    # they must not be scored, and they must not count as generated.
+    wanted = {str(problem["question_id"]) for problem in problems}
+    done = {qid: record for qid, record in done.items() if qid in wanted}
     passed, score_error = score(problems, done, args)
     count_scored(problems, passed, tally)
     if score_error and any(record.get("code") for record in done.values()):
