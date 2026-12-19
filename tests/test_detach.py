@@ -18,6 +18,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -211,7 +212,9 @@ class MainDetach(TempRun):
 
     def test_detach_prints_pid_log_and_resume_and_returns_zero(self):
         buffer = io.StringIO()
-        with mock_argv([str(self.stub), "--detach", "--out", str(self.out)]):
+        with mock_argv([str(self.stub), "--detach", "--out", str(self.out)]), \
+                mock.patch.object(run_battery, "load_plan", return_value=(None, None, None, None)), \
+                mock.patch.object(run_battery, "gate", return_value=[]):
             with contextlib.redirect_stdout(buffer):
                 code = run_battery.main(["--detach", "--out", str(self.out)])
         printed = buffer.getvalue()

@@ -59,6 +59,8 @@ def build_command(leg: str, args: LegArgs, cli: str, json_path: str) -> list[str
         command += ["--seed", str(args.seed)]
     if leg == "ifeval" and args.limit:
         command += ["--ifeval-limit", str(args.limit)]
+    if leg == "toolbench" and args.limit:
+        command += ["--scenarios", *[f"TC-{number:02d}" for number in range(1, args.limit + 1)]]
     return command
 
 

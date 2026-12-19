@@ -610,10 +610,107 @@ class StatusAndDetachTest(FakeRun):
     def test_detach_starts_a_child_and_names_where_to_look(self):
         child = [sys.executable, "scripts/run_battery.py", "--out", str(self.out)]
         with mock.patch.object(run_battery.detach, "launch",
-                               return_value=(4242, self.out / "run.log", child)):
+                               return_value=(4242, self.out / "run.log", child)), \
+                mock.patch.object(run_battery, "load_plan", return_value=(None, None, None, None)), \
+                mock.patch.object(run_battery, "gate", return_value=[]):
             code = run_battery.main(["--profile", "profiles/example.toml", "--out", str(self.out),
                                      "--detach"])
         self.assertEqual(code, 0)
+
+    def test_detach_runs_the_gate_first_and_starts_nothing_when_it_blocks(self):
+        failed = [run_battery.preflight.Check("tool_roundtrip", False, "no tool_calls")]
+        with mock.patch.object(run_battery.detach, "launch") as launch, \
+                mock.patch.object(run_battery, "load_plan", return_value=(None, None, None, None)), \
+                mock.patch.object(run_battery, "gate", return_value=failed):
+            code = run_battery.main(["--profile", "profiles/example.toml", "--out", str(self.out),
+                                     "--detach"])
+        self.assertEqual(code, 1)
+        launch.assert_not_called()
+
+    def test_detach_marks_the_child_as_gated_so_the_gate_is_not_run_twice(self):
+        child = [sys.executable, "scripts/run_battery.py", "--out", str(self.out)]
+        with mock.patch.object(run_battery.detach, "launch",
+                               return_value=(4242, self.out / "run.log", child)) as launch, \
+                mock.patch.object(run_battery, "load_plan", return_value=(None, None, None, None)), \
+                mock.patch.object(run_battery, "gate", return_value=[]):
+            run_battery.main(["--profile", "profiles/example.toml", "--out", str(self.out),
+                              "--detach"])
+        self.assertIn("--gated", launch.call_args.args[0])
+
+
+class BehaviorGateTest(FakeRun):
+    """The gate runs wiring, then behavior, then the canary, and stops at the first failure."""
+
+    def run_gate(self, plan, **changes):
+        fixture = (fixtures.RICH, fixtures.SERVER, fixtures.PILOT)
+        args = self.args(skip_preflight=False, skip_canary=False, canary_items=3, plan=None,
+                         judge_model="", judge_endpoint="", **changes)
+        wiring = [run_battery.preflight.Check("endpoint", True, "answered")]
+        with mock.patch.object(run_battery.preflight, "run_preflight", return_value=wiring), \
+                mock.patch.object(run_battery.preflight, "write_preflight"):
+            return run_battery.gate(plan, args, fixture, str(self.root))
+
+    def test_a_failing_tool_round_trip_blocks_before_any_canary_runs(self):
+        plan = fixtures.plan(fixtures.FITS, selected=("toolbench",))
+        bad = run_battery.behavior.Outcome(False, "the reply had no tool_calls")
+        with mock.patch.object(run_battery.behavior, "tool_round_trip", return_value=bad), \
+                mock.patch.object(run_battery, "canary_checks") as canary:
+            checks = self.run_gate(plan)
+        self.assertEqual([check.name for check in run_battery.preflight.blocked(checks)],
+                         ["tool_roundtrip"])
+        canary.assert_not_called()
+
+    def test_no_tool_leg_planned_means_no_round_trip(self):
+        plan = fixtures.plan(fixtures.FITS, selected=("math500",))
+        with mock.patch.object(run_battery.behavior, "tool_round_trip") as trip, \
+                mock.patch.object(run_battery, "canary_checks", return_value=[]):
+            self.run_gate(plan)
+        trip.assert_not_called()
+
+    def test_a_leg_that_cannot_run_blocks_through_the_canary(self):
+        plan = fixtures.plan(fixtures.FITS, selected=("math500",))
+        dead = run_battery.preflight.Check("canary:math500", False,
+                                           "died on: ModuleNotFoundError: sympy")
+        with mock.patch.object(run_battery, "canary_checks", return_value=[dead]):
+            checks = self.run_gate(plan)
+        self.assertEqual([check.name for check in run_battery.preflight.blocked(checks)],
+                         ["canary:math500"])
+
+    def test_a_profile_script_that_fails_blocks(self):
+        plan = fixtures.plan(fixtures.FITS, selected=("math500",))
+        bad = [("tokcmp.py", run_battery.behavior.Outcome(False, "exit 1: 5 of 9 differ"))]
+        with mock.patch.object(run_battery.behavior, "profile_checks", return_value=bad), \
+                mock.patch.object(run_battery, "canary_checks", return_value=[]):
+            checks = self.run_gate(plan)
+        self.assertEqual([check.name for check in run_battery.preflight.blocked(checks)],
+                         ["profile:tokcmp.py"])
+
+    def test_skipping_the_canary_is_recorded_and_does_not_block(self):
+        plan = fixtures.plan(fixtures.FITS, selected=("math500",))
+        args = self.args(skip_canary=True, canary_items=3)
+        checks = run_battery.canary_checks(plan, args, self.out, str(self.root))
+        self.assertEqual([check.name for check in checks], ["canary"])
+        self.assertFalse(run_battery.preflight.blocked(checks))
+
+    def test_the_canary_runs_each_leg_on_a_few_items_in_its_own_directory(self):
+        plan = fixtures.plan(fixtures.FITS, selected=("math500",))
+        args = self.args(skip_canary=False, canary_items=3, resume=False, judge_model="",
+                         judge_endpoint="")
+        seen = {}
+
+        def fake_run(command, log, limit, watch=None):
+            seen["command"] = command
+            return 0, False, ""
+        good = {"leg": "math500", "status": "pass", "items": 3, "scored": 3, "correct": 3,
+                "failed": 0, "tps": 100.0}
+        with mock.patch.object(run_battery, "missing_reason", return_value=""), \
+                mock.patch.object(run_battery, "_run_command", side_effect=fake_run), \
+                mock.patch.object(run_battery, "read_block", return_value=good):
+            checks = run_battery.canary_checks(plan, args, self.out, str(self.root))
+        self.assertTrue(all(check.ok for check in checks), checks)
+        self.assertEqual(seen["command"][-2:], ["--limit", "3"])
+        self.assertIn(str(self.out / "canary"), " ".join(seen["command"]))
+        self.assertNotIn(str(self.out / "legs"), " ".join(seen["command"]))
 
 
 class LoadPlanTest(FakeRun):

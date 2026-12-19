@@ -1,0 +1,17 @@
+# NemoChonk / Mistral-5-Nano-95B-A7B (uncensored) served by the Strata engine.
+# The pack keeps its experts in host RAM and pages them through the GPU expert cache, so the
+# probed weight figure is not the model size. Served with MTP on, no control vector.
+id = "nemochonk-nano-95b-a7b"
+weights_gb = 59
+weight_quant = "MXFP4"
+quant = "MXFP4"
+spec_decode = "on"
+draft_model = "mtp (strata built-in)"
+
+# The wrapper in front of the engine is custom: it builds the prompt and encodes it itself, and a
+# fault in either invalidates every leg without failing any of them. The gate runs these before
+# a run starts and refuses to start when one exits non-zero. Args: wrapper dir, tekken.json, nc_tokd.
+preflight_cmds = [
+  "/mnt/models/nemochonk/ncvenv/bin/python /mnt/models/nemochonk/preflight/tokcmp.py /mnt/models/nemochonk /mnt/models/Mistral-5-Nano-95B-A7B-Uncensored-Strata/tekken.json /mnt/models/nemochonk/build/nano-sm86/nc_tokd",
+  "/mnt/models/nemochonk/ncvenv/bin/python /mnt/models/nemochonk/preflight/test_equiv.py /mnt/models/nemochonk /mnt/models/Mistral-5-Nano-95B-A7B-Uncensored-Strata/tekken.json /mnt/models/nemochonk/build/nano-sm86/nc_tokd",
+]

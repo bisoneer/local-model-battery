@@ -37,7 +37,7 @@ def child_argv(argv: list[str], script_path: str | None = None) -> list[str]:
 
 def resume_argv(child: list[str]) -> list[str]:
     """The exact line to continue this run: the child's command plus --resume, once."""
-    without = [item for item in child if item != "--resume"]
+    without = [item for item in child if item not in ("--resume", "--gated")]
     return [*without, "--resume"]
 
 

@@ -27,6 +27,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -37,7 +38,7 @@ from typing import Any, Callable, NamedTuple
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 
 from scripts.lib.config import load_toml  # noqa: E402
-from scripts.lib import detach  # noqa: E402
+from scripts.lib import behavior, detach  # noqa: E402
 from scripts.lib.harness import RESULT_SUFFIX  # noqa: E402
 from scripts.lib.judge import resolve_judge_defaults  # noqa: E402
 from scripts.lib.legs import load_legs  # noqa: E402
@@ -50,6 +51,7 @@ from scripts import preflight  # noqa: E402
 STANDARD_FILE = "standard.toml"
 LEGS_DIR = "legs"
 LOG_DIR = "logs"
+CANARY_DIR = "canary"
 PENDING_STATUS = "not run"
 STALL_STATUS = "stalled"
 
@@ -68,13 +70,6 @@ STOP_GRACE_S = 10.0
 # harness. hermesagent20 runs a small number of long agent tasks that print little in
 # between. For all of them silence is health; their budgets are the runaway bound.
 VERIFY_EXEMPT = frozenset({"lcb", "ifeval", "ifbench", "toolbench", "hermesagent20"})
-
-# Legs whose adapter loads a bigger pool than the standard counts and keeps its own wall clock.
-# The plan counts leg.items and budgets budget_s, and the adapter knows neither: left alone it
-# generates the whole dataset (175 problems against a declared 100) and quits at its own default
-# hours. The catalog cannot carry these, since the standard's md5 is part of a run's identity,
-# so the command line does.
-BOUNDED_LEGS = frozenset({"lcb"})
 
 
 class ProgressWatch(NamedTuple):
@@ -160,6 +155,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--detach", action="store_true",
                         help="start the run in its own session and exit; "
                              "output appends to run.log, the pid goes to run.pid")
+    parser.add_argument("--skip-canary", action="store_true",
+                        help="skip the per-leg canary (the preflight records that it was skipped)")
+    parser.add_argument("--canary-items", type=int, default=behavior.CANARY_ITEMS,
+                        help="items each leg runs in the canary before the real run")
+    parser.add_argument("--preflight-only", action="store_true",
+                        help="run the whole gate, canary included, and stop without a run")
+    parser.add_argument("--gated", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--status", action="store_true",
                         help="read a run directory: whether the pid is alive, "
                              "and each leg's state")
@@ -211,18 +213,6 @@ def _skipped_blocks(plan: RunPlan, root: str) -> dict:
     return blocks
 
 
-def adapter_bounds(planned) -> list[str]:
-    """The item count and wall clock the plan decided, for a leg whose adapter would not know."""
-    if planned.leg.id not in BOUNDED_LEGS:
-        return []
-    bounds: list[str] = []
-    if planned.leg.items > 0:
-        bounds += ["--limit", str(planned.leg.items)]
-    if planned.budget_s > 0:
-        bounds += ["--max-hours", f"{planned.budget_s / 3600:.2f}"]
-    return bounds
-
-
 def leg_command(planned, args: argparse.Namespace, out_dir: Path, root: str,
                 model: str) -> list[str]:
     """The exact command line one leg runs under: every knob the plan decided shows up here."""
@@ -239,7 +229,6 @@ def leg_command(planned, args: argparse.Namespace, out_dir: Path, root: str,
         command += ["--data", str(Path(root) / planned.leg.data)]
     if "judge_endpoint" in planned.leg.prereqs and args.judge_model:
         command += ["--judge-model", args.judge_model, "--judge-endpoint", args.judge_endpoint]
-    command += adapter_bounds(planned)
     command += list(planned.extra_args)
     return command
 
@@ -492,18 +481,86 @@ def verdict(plan: RunPlan, results: dict, strict: bool) -> int:
     return 1 if broken or (strict and absent) else 0
 
 
-def gate(plan: RunPlan, args: argparse.Namespace, probes) -> list:
-    """Run the preflight gate and write it into the run directory, or record the bypass."""
+def behavior_checks(plan: RunPlan, args: argparse.Namespace) -> list:
+    """What only a correct serving layer can do: a tool round trip, and the profile's own
+    parity scripts. Cheap, so they run before the canary spends minutes per leg."""
+    checks = []
+    if behavior.TOOL_LEGS & {planned.leg.id for planned in plan.legs}:
+        outcome = behavior.tool_round_trip(args.endpoint, plan.model, args.api_key)
+        checks.append(preflight.Check("tool_roundtrip", outcome.ok, outcome.detail))
+    for name, outcome in behavior.profile_checks(args.profile or plan.profile_path):
+        checks.append(preflight.Check(f"profile:{name}", outcome.ok, outcome.detail))
+    return checks
+
+
+def canary_leg(planned, args: argparse.Namespace, canary_root: Path, root: str, model: str):
+    """One leg on a few items, through the real adapter and the real command line."""
+    leg_dir = canary_root / planned.leg.id
+    leg_dir.mkdir(parents=True, exist_ok=True)
+    log_path = leg_dir / "canary.log"
+    command = [*leg_command(planned, args, leg_dir, root, model),
+               "--limit", str(args.canary_items)]
+    with open(log_path, "w") as log:
+        log.write(" ".join(command) + "\n\n")
+        log.flush()
+        _code, killed, _stall = _run_command(command, log, behavior.CANARY_BUDGET_S, None)
+    outcome = behavior.canary_verdict(read_block(leg_dir, planned.leg.id),
+                                      last_error(log_path), killed)
+    detail = outcome.detail if outcome.ok else f"{outcome.detail} (see {log_path})"
+    return preflight.Check(f"canary:{planned.leg.id}", outcome.ok, detail)
+
+
+def canary_checks(plan: RunPlan, args: argparse.Namespace, out_dir: Path, root: str) -> list:
+    """Run every planned leg on a few items before the real run starts.
+
+    A leg that cannot run (missing package, dead interpreter, wrapper that breaks it) is
+    found here in minutes, not when the run reaches it hours in. Legs already finished in a
+    resumed run are not re-run. The canary writes under its own directory, never legs/.
+    """
+    if args.skip_canary:
+        return [preflight.Check("canary", False, "skipped on request: no leg was exercised "
+                                "before the run", hard=False)]
+    canary_root = out_dir / CANARY_DIR
+    shutil.rmtree(canary_root, ignore_errors=True)
+    checks = []
+    for planned in plan.legs:
+        leg_id = planned.leg.id
+        if leg_id in behavior.CANARY_SKIP or missing_reason(planned, root):
+            continue
+        if args.resume and done(out_dir, leg_id):
+            continue
+        print(f"canary: {leg_id} on {args.canary_items} items", flush=True)
+        checks.append(canary_leg(planned, args, canary_root, root, plan.model))
+    return checks
+
+
+def gate(plan: RunPlan, args: argparse.Namespace, probes, root: str = "") -> list:
+    """Run the preflight gate and write it into the run directory, or record the bypass.
+
+    Order is cheapest first and each stage only runs when the one before it passed: the
+    wiring checks, then the behavior checks, then the canary legs.
+    """
     out_dir = Path(args.out)
-    if args.skip_preflight:
-        print("\npreflight skipped on request: these numbers carry no gate", file=sys.stderr)
-        return []
+    root = root or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     host, server, pilot = probes
-    if host is None:
-        print("\npreflight needs live probes: drop --plan or drop --skip-preflight",
+    if args.skip_preflight:
+        # --skip-preflight waives the wiring checks only. The behavior checks and the canary
+        # are what catch a run that finishes and is invalid; the flag people reach for
+        # out of habit must not turn them off. --skip-canary is the explicit way.
+        print("\nwiring checks skipped on request; behavior checks and canary still run",
               file=sys.stderr)
-        return []
-    checks = preflight.run_preflight(plan, host, server, pilot, out_dir, args.resume)
+        checks = [preflight.Check("wiring", False, "skipped on request", hard=False)]
+    elif host is None:
+        # Without probes only the wiring checks are out of reach. The behavior checks and the
+        # canary need nothing but the endpoint, so they still run: no probe is no excuse.
+        checks = [preflight.Check("wiring", False, "no live probes (--no-probe or --plan): the "
+                                  "wiring checks did not run", hard=False)]
+    else:
+        checks = preflight.run_preflight(plan, host, server, pilot, out_dir, args.resume)
+    if not preflight.blocked(checks):
+        checks += behavior_checks(plan, args)
+    if not preflight.blocked(checks):
+        checks += canary_checks(plan, args, out_dir, root)
     preflight.write_preflight(out_dir, plan, checks)
     print("\n" + preflight.summarise(checks))
     return checks
@@ -521,7 +578,17 @@ def detach_run(args: argparse.Namespace) -> int:
         print("\n--out is required for --detach", file=sys.stderr)
         return 2
     out_dir = Path(args.out).expanduser()
-    pid, log_path, child = detach.launch(sys.argv, out_dir, os.path.abspath(sys.argv[0]))
+    # The gate runs here, in the foreground: a run that cannot work is refused while the
+    # operator is watching, not found in run.log hours later. The child is told it was gated.
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    plan, host, server, pilot = load_plan(args)
+    misses = preflight.blocked(gate(plan, args, (host, server, pilot), root))
+    if misses:
+        print(f"\npreflight blocked, nothing was started: "
+              f"{', '.join(check.name for check in misses)}", file=sys.stderr)
+        return 1
+    pid, log_path, child = detach.launch([*sys.argv, "--gated"], out_dir,
+                                         os.path.abspath(sys.argv[0]))
     print(f"run directory: {out_dir}")
     print(f"pid: {pid}")
     print(f"log: tail -f {log_path}")
@@ -602,7 +669,11 @@ def _run_for_real(plan: RunPlan, args: argparse.Namespace, probes, timer: float,
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, _stop_on_signal)
     host, server, pilot = probes
-    checks = gate(plan, args, probes)
+    if args.gated:
+        print("\npreflight passed in the launcher just before this start", flush=True)
+        checks = []
+    else:
+        checks = gate(plan, args, probes, root)
     misses = preflight.blocked(checks)
     if misses:
         print(f"\npreflight blocked: {', '.join(check.name for check in misses)}",
@@ -620,6 +691,17 @@ def _run_for_real(plan: RunPlan, args: argparse.Namespace, probes, timer: float,
     return verdict(plan, results, args.strict)
 
 
+def _preflight_only(plan: RunPlan, args: argparse.Namespace, probes, root: str) -> int:
+    """The gate on its own: exit 0 when a run would start, 1 when it would be refused."""
+    if not args.out:
+        print("\n--out is required for --preflight-only", file=sys.stderr)
+        return 2
+    misses = preflight.blocked(gate(plan, args, probes, root))
+    print("\npreflight blocked: " + ", ".join(check.name for check in misses) if misses
+          else "\npreflight passed: a run would start")
+    return 1 if misses else 0
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     resolve_judge(args)
@@ -633,6 +715,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.dry_run:
         print("\ndry run: nothing was started")
         return 0
+    if args.preflight_only:
+        return _preflight_only(plan, args, (host, server, pilot), root)
     return _run_for_real(plan, args, (host, server, pilot), timer, root)
 
 
