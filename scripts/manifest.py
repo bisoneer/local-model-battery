@@ -241,6 +241,17 @@ def _deviation_lines(plan: RunPlan) -> list[str]:
         for item in plan.deviations]
 
 
+def _blind_lines(plan: RunPlan, results: dict) -> list[str]:
+    """Name the legs that cannot see cut-off replies, so their blank counts are not read as 0."""
+    blind = [planned.id for planned in plan.legs
+             if "cap_hits" in results.get(planned.id, {})
+             and results[planned.id]["cap_hits"] is None]
+    if not blind:
+        return []
+    return [f"Cap hits and runaways not measured by: {', '.join(blind)} (they read a "
+            f"finished report, so a looped reply scores as a plain failure there)."]
+
+
 def notes(plan: RunPlan, results: dict) -> str:
     """The run's own account of itself, ending in the stamp."""
     lines = [
@@ -254,18 +265,13 @@ def notes(plan: RunPlan, results: dict) -> str:
     ]
     lines += [_row(planned, results.get(planned.id, {})) for planned in plan.legs]
     totals = _totals(plan, results)
-    blind = [planned.id for planned in plan.legs
-             if "cap_hits" in results.get(planned.id, {})
-             and results[planned.id]["cap_hits"] is None]
     lines += [
         "",
         f"Totals: {totals['items']} items, {totals['cap_hits']} cap hits, "
         f"{totals['runaway']} runaways, {totals['timeout_hits']} timeouts.",
         f"Skipped: {', '.join(skip.leg for skip in plan.skips) or 'none'}",
     ]
-    if blind:
-        lines.append(f"Cap hits and runaways not measured by: {', '.join(blind)} (they read a "
-                     f"finished report, so a looped reply scores as a plain failure there).")
+    lines += _blind_lines(plan, results)
     lines += [f"- {skip.leg}: {skip.reason}" for skip in plan.skips]
     lines += _deviation_lines(plan)
     lines += [f"- warning: {warning}" for warning in plan.warnings]

@@ -125,6 +125,23 @@ def _ask(kind: str, prompt: str, args: LegArgs, sampling: Sampling | None):
                      extra_body=body or None)
 
 
+def _classify(kind: str, response) -> Verdict:
+    """What a reply that arrived says about the model: stopped, looped, capped or empty."""
+    tokens = response.completion_tokens
+    chars = len(response.content)
+    if response.finish_reason == "length" and not response.content:
+        return Verdict(kind, "looped", tokens,
+                       f"finish=length at {tokens} tokens, 0 content chars")
+    if harness.is_runaway(response):
+        return Verdict(kind, "looped", tokens, f"the same text repeating over {tokens} tokens")
+    if response.finish_reason == "length":
+        return Verdict(kind, "capped", tokens,
+                       f"cut off at the cap after {tokens} tokens ({chars} content chars)")
+    if not response.content:
+        return Verdict(kind, "empty", tokens, f"empty content after {tokens} tokens")
+    return Verdict(kind, "", tokens)
+
+
 def _verdict(kind: str, prompt: str, args: LegArgs, sampling: Sampling | None) -> Verdict:
     """Judge one prompt. A failed request is asked once more: a flake is not the model."""
     response = _ask(kind, prompt, args, sampling)
@@ -132,20 +149,7 @@ def _verdict(kind: str, prompt: str, args: LegArgs, sampling: Sampling | None) -
         response = _ask(kind, prompt, args, sampling)
     if not response.ok:
         return Verdict(kind, "request failed", note=str(response.error or response.status))
-    tokens = response.completion_tokens
-    chars = len(response.content)
-    if response.finish_reason == "length" and not response.content:
-        return Verdict(kind, "looped", tokens,
-                       f"finish=length at {tokens} tokens, 0 content chars")
-    if harness.is_runaway(response):
-        return Verdict(kind, "looped", tokens,
-                       f"the same text repeating over {tokens} tokens")
-    if response.finish_reason == "length":
-        return Verdict(kind, "capped", tokens,
-                       f"cut off at the cap after {tokens} tokens ({chars} content chars)")
-    if not response.content:
-        return Verdict(kind, "empty", tokens, f"empty content after {tokens} tokens")
-    return Verdict(kind, "", tokens)
+    return _classify(kind, response)
 
 
 def _run(prompts: tuple[tuple[str, str], ...], args: LegArgs,

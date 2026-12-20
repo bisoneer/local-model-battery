@@ -139,12 +139,8 @@ def tool_round_trip(endpoint: str, model: str, api_key: str,
     return Outcome(True, "called get_weather(Paris), then answered from the tool result")
 
 
-def canary_verdict(block: dict | None, last_error: str = "", killed: bool = False) -> Outcome:
-    """Whether a leg run on a few items produced a real score.
-
-    Accuracy on three items says nothing and is not judged. What is judged is whether the
-    leg ran: it finished, scored at least one item, and no item died on infrastructure.
-    """
+def _did_not_run(block: dict | None, last_error: str, killed: bool) -> Outcome | None:
+    """A canary that never produced a usable block, or died producing it."""
     if killed:
         return Outcome(False, f"did not finish {CANARY_ITEMS} items in {CANARY_BUDGET_S // 60} "
                               f"minutes; the full leg budget cannot be trusted")
@@ -152,6 +148,11 @@ def canary_verdict(block: dict | None, last_error: str = "", killed: bool = Fals
         return Outcome(False, f"wrote no result block{': ' + last_error if last_error else ''}")
     if last_error:
         return Outcome(False, f"died on: {last_error}")
+    return None
+
+
+def _ran_badly(block: dict) -> Outcome | None:
+    """A block whose items failed to run, timed out or were cut off before an answer."""
     if block.get("status") in ("timeout", "stalled"):
         return Outcome(False, f"status {block['status']}: {block.get('reason', '')}")
     if block.get("failed") or block.get("errors"):
@@ -160,16 +161,40 @@ def canary_verdict(block: dict | None, last_error: str = "", killed: bool = Fals
                               f"to run: {first[:160]}")
     if block.get("timeout_hits"):
         return Outcome(False, f"{block['timeout_hits']} items hit the per-item timeout")
-    # A leg that does not measure these writes None; only a real count is judged. On a few
-    # items any cut-off reply is more than the tolerated share: the full leg would read a floor.
+    return _cut_off(block)
+
+
+def _cut_off(block: dict) -> Outcome | None:
+    """Replies the cap or a loop ended. None is unmeasured and never judged.
+
+    On a few items any cut-off reply is more than the tolerated share: the full leg would
+    read a floor.
+    """
     for key, what in (("cap_hits", "cap cut a reply short"), ("runaway", "reply ran away")):
         if block.get(key):
             return Outcome(False, f"{block[key]} of {block.get('items', 0)} items: {what} "
                                   f"({key}); the full leg would score a floor, not the model")
-    counted = block.get("items", 0) if block.get("leg") in COUNT_ONLY_LEGS else block.get("scored", 0)
+    return None
+
+
+def canary_verdict(block: dict | None, last_error: str = "", killed: bool = False) -> Outcome:
+    """Whether a leg run on a few items produced a real score.
+
+    Accuracy on three items says nothing and is not judged. What is judged is whether the
+    leg ran: it finished, scored at least one item, no item died on infrastructure and no
+    reply was cut off.
+    """
+    failed = _did_not_run(block, last_error, killed)
+    if failed or block is None:
+        return failed or Outcome(False, "wrote no result block")
+    failed = _ran_badly(block)
+    if failed:
+        return failed
+    count_only = block.get("leg") in COUNT_ONLY_LEGS
+    counted = block.get("items", 0) if count_only else block.get("scored", 0)
     if not counted:
         return Outcome(False, "scored no items")
-    return Outcome(True, f"{counted} items {'counted' if block.get('leg') in COUNT_ONLY_LEGS else 'scored'}, "
+    return Outcome(True, f"{counted} items {'counted' if count_only else 'scored'}, "
                          f"{block.get('correct', 0)} correct, {block.get('tps', 0)} tok/s")
 
 
