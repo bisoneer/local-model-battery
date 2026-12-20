@@ -205,6 +205,11 @@ def start_allowed(out_dir: Path, plan: RunPlan) -> tuple[bool, str]:
     return True, "preflight passed and the standard is unchanged"
 
 
+def _count(value: object) -> str:
+    """A counter, or n/a when the leg never looked: a bare 0 would read as "none"."""
+    return str(value) if isinstance(value, int) else "n/a"
+
+
 def _rate(value: object) -> str:
     return f"{value:.1f}" if isinstance(value, (int, float)) and value else "-"
 
@@ -223,8 +228,8 @@ def _totals(plan: RunPlan, results: dict) -> dict:
 
 def _row(planned, stats: dict) -> str:
     return (f"| {planned.id} | {stats.get('status', 'not run')} | {stats.get('items', 0)} | "
-            f"{_rate(stats.get('tps'))} | {stats.get('cap_hits', 0)} | "
-            f"{stats.get('runaway', 0)} | {stats.get('timeout_hits', 0)} |")
+            f"{_rate(stats.get('tps'))} | {_count(stats.get('cap_hits', 0))} | "
+            f"{_count(stats.get('runaway', 0))} | {stats.get('timeout_hits', 0)} |")
 
 
 def _deviation_lines(plan: RunPlan) -> list[str]:
@@ -249,12 +254,18 @@ def notes(plan: RunPlan, results: dict) -> str:
     ]
     lines += [_row(planned, results.get(planned.id, {})) for planned in plan.legs]
     totals = _totals(plan, results)
+    blind = [planned.id for planned in plan.legs
+             if "cap_hits" in results.get(planned.id, {})
+             and results[planned.id]["cap_hits"] is None]
     lines += [
         "",
         f"Totals: {totals['items']} items, {totals['cap_hits']} cap hits, "
         f"{totals['runaway']} runaways, {totals['timeout_hits']} timeouts.",
         f"Skipped: {', '.join(skip.leg for skip in plan.skips) or 'none'}",
     ]
+    if blind:
+        lines.append(f"Cap hits and runaways not measured by: {', '.join(blind)} (they read a "
+                     f"finished report, so a looped reply scores as a plain failure there).")
     lines += [f"- {skip.leg}: {skip.reason}" for skip in plan.skips]
     lines += _deviation_lines(plan)
     lines += [f"- warning: {warning}" for warning in plan.warnings]

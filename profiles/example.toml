@@ -17,3 +17,10 @@ n_kv_heads = 8
 head_dim = 128
 # The cache type the serve actually uses. Leave it out to inherit standard.toml serve.kv_k.
 kv_type = "q8_0"
+
+[vendor_sampling]
+# Optional. What the model's authors recommend. Never used to score: only to tell, when the
+# loop probe fails at the standard sampling, whether the loop is greedy decoding or the serve.
+temperature = 1.0
+top_p = 0.95
+top_k = -1

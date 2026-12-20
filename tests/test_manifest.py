@@ -231,6 +231,16 @@ class NotesTest(unittest.TestCase):
     def test_a_leg_that_never_ran_says_so(self):
         self.assertIn("not run", notes(rich_plan(), {}))
 
+    def test_a_leg_that_did_not_measure_cut_offs_says_so_and_adds_nothing(self):
+        results = {**RESULTS, "ifeval": {"status": "pass", "items": 541, "tps": 150.0,
+                                         "cap_hits": None, "runaway": None,
+                                         "timeout_hits": 0}}
+        text = notes(plan(FITS, selected=("selftest", "ifeval")), results)
+        row = next(line for line in text.splitlines() if line.startswith("| ifeval"))
+        self.assertIn("n/a", row)
+        self.assertNotIn("None", text)
+        self.assertIn("Cap hits and runaways not measured by: ifeval", text)
+
     def test_the_notes_end_in_the_comparability_stamp(self):
         text = notes(quiet_plan(), RESULTS)
         self.assertIn("Stamp: `ON-STANDARD v2`", text)

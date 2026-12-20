@@ -76,6 +76,27 @@ python scripts/report.py results/<run>
 - `--model` is the alias the endpoint expects, not a display name.
 - `--legs` takes a comma-separated subset of leg ids.
 
+### The gate before the legs
+
+`run_battery.py` runs a gate before the first leg and refuses to start when it fails:
+
+- Wiring: endpoint, context, thinking switch, slots, host fit, data files.
+- Sampling: the temperature and seed `standard.toml` pins must be the ones the legs send.
+- Loop probe: about a dozen varied prompts (lowercase and no-comma constraints, math, code,
+  chat) through the legs' own call, at the legs' own temperature, cap and thinking switch.
+  More than 10% that hit the cap or come back empty blocks the run. Hybrid-reasoning models
+  can loop forever under greedy decoding, and every leg then scores a floor.
+- Canary: a few items per leg through the real adapter. Cap hits and runaways there fail it.
+
+When the loop probe fails and the profile has a `[vendor_sampling]` table, the failed prompts
+are re-asked at that sampling and the message says whether the loop is greedy decoding or
+the serving setup. A greedy loop is a decision for the operator: keep the standard sampling
+for comparability and queue a labeled vendor-sampling rerun, then start with
+`--skip-loop-probe`. The preflight records the skip.
+
+Legs that only read a finished report (ifeval, ifbench, toolbench) cannot see cut-off replies.
+Their cap-hit and runaway counts show `n/a`, never 0, and the run notes name them.
+
 ### The consult brief
 
 `scripts/consult.py` reads the host and the model, probes the endpoint and prints:

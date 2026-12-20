@@ -38,8 +38,8 @@ from typing import Any, Callable, NamedTuple
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 
 from scripts.lib.config import load_toml  # noqa: E402
-from scripts.lib import behavior, detach  # noqa: E402
-from scripts.lib.harness import RESULT_SUFFIX  # noqa: E402
+from scripts.lib import behavior, detach, harness, loop_probe  # noqa: E402
+from scripts.lib.harness import LegArgs, RESULT_SUFFIX  # noqa: E402
 from scripts.lib.judge import resolve_judge_defaults  # noqa: E402
 from scripts.lib.legs import load_legs  # noqa: E402
 from scripts.lib.plan_run import RunPlan  # noqa: E402
@@ -157,6 +157,9 @@ def build_parser() -> argparse.ArgumentParser:
                              "output appends to run.log, the pid goes to run.pid")
     parser.add_argument("--skip-canary", action="store_true",
                         help="skip the per-leg canary (the preflight records that it was skipped)")
+    parser.add_argument("--skip-loop-probe", action="store_true",
+                        help="skip the loop probe (the preflight records that it was skipped). "
+                             "Use it only after deciding what a looping model should do")
     parser.add_argument("--canary-items", type=int, default=behavior.CANARY_ITEMS,
                         help="items each leg runs in the canary before the real run")
     parser.add_argument("--preflight-only", action="store_true",
@@ -438,13 +441,18 @@ def done(out_dir: Path, leg_id: str) -> bool:
     return bool(block) and block.get("status") in SETTLED_STATUSES
 
 
+def _shown(count: object) -> str:
+    return str(count) if isinstance(count, int) else "n/a"
+
+
 def _summary_row(leg_id: str, block: dict) -> str:
     if block.get("status") == PENDING_STATUS:
         return f"  {leg_id:16s} not run          {block.get('reason', '')}"
     return (f"  {leg_id:16s} {block.get('status', '?'):8s} "
             f"{block.get('correct', 0)}/{block.get('scored', 0)}"
             f"  {block.get('score_pct', 0)}%  {block.get('tps', 0)} tok/s"
-            f"  cap hits {block.get('cap_hits', 0)}  runaway {block.get('runaway', 0)}"
+            f"  cap hits {_shown(block.get('cap_hits', 0))}"
+            f"  runaway {_shown(block.get('runaway', 0))}"
             f"  timeouts {block.get('timeout_hits', 0)}")
 
 
@@ -484,13 +492,55 @@ def verdict(plan: RunPlan, results: dict, strict: bool) -> int:
 def behavior_checks(plan: RunPlan, args: argparse.Namespace) -> list:
     """What only a correct serving layer can do: a tool round trip, and the profile's own
     parity scripts. Cheap, so they run before the canary spends minutes per leg."""
-    checks = []
+    checks = [preflight.Check("sampling", *_as_pair(
+        loop_probe.sampling_matches_standard(load_toml(STANDARD_FILE))))]
+    if not preflight.blocked(checks):
+        checks.append(loop_probe_check(plan, args))
+    if preflight.blocked(checks):
+        return checks
     if behavior.TOOL_LEGS & {planned.leg.id for planned in plan.legs}:
         outcome = behavior.tool_round_trip(args.endpoint, plan.model, args.api_key)
         checks.append(preflight.Check("tool_roundtrip", outcome.ok, outcome.detail))
     for name, outcome in behavior.profile_checks(args.profile or plan.profile_path):
         checks.append(preflight.Check(f"profile:{name}", outcome.ok, outcome.detail))
     return checks
+
+
+def _as_pair(outcome) -> tuple[bool, str]:
+    return outcome.ok, outcome.detail
+
+
+def probe_leg_args(plan: RunPlan, args: argparse.Namespace) -> list[LegArgs]:
+    """One probe per thinking mode the plan uses, each at the cap most of its legs share.
+
+    A hybrid model can loop with thinking on and answer fine with it off, so a mode the
+    probe skips is a mode nobody checked. A plan with no thinking switch probes once at the
+    harness cap: a loop hits any cap.
+    """
+    modes: dict[str, list[int]] = {}
+    for planned in plan.legs:
+        if planned.thinking in THINKING_SWITCHES:
+            modes.setdefault(planned.thinking, []).append(planned.cap)
+    if not modes:
+        modes = {"on": [harness.DEFAULT_CAP]}
+    return [LegArgs(model=plan.model, endpoint=args.endpoint, api_key=args.api_key,
+                    cap=max(set(caps), key=lambda cap: (caps.count(cap), -cap)),
+                    thinking=mode, timeout_s=loop_probe.PROBE_TIMEOUT_S)
+            for mode, caps in sorted(modes.items())]
+
+
+def loop_probe_check(plan: RunPlan, args: argparse.Namespace):
+    """Ask a few varied prompts at the legs' own sampling; a model that never stops blocks."""
+    if args.skip_loop_probe:
+        return preflight.Check("loop_probe", False, "skipped on request: nobody checked the "
+                               "model stops on its own at this sampling", hard=False)
+    vendor = loop_probe.load_vendor_sampling(args.profile or plan.profile_path)
+    for probe_args in probe_leg_args(plan, args):
+        outcome = loop_probe.loop_probe(probe_args, vendor=vendor)
+        if not outcome.ok:
+            return preflight.Check("loop_probe", False,
+                                   f"thinking {probe_args.thinking}: {outcome.detail}")
+    return preflight.Check("loop_probe", True, outcome.detail)
 
 
 def canary_leg(planned, args: argparse.Namespace, canary_root: Path, root: str, model: str):

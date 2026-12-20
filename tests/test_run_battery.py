@@ -565,7 +565,8 @@ class MainTest(FakeRun):
         with self._patched(plan), mock.patch.object(run_battery, "missing_reason",
                                                     return_value="script is missing"):
             code = run_battery.main(["--profile", "profiles/example.toml", "--out", str(self.out),
-                                     "--skip-preflight", "--legs", "math500,mmlu"])
+                                     "--skip-preflight", "--skip-loop-probe",
+                                     "--legs", "math500,mmlu"])
         self.assertEqual(code, 0)
         self.assertTrue((self.out / "MANIFEST.json").is_file())
         self.assertIn("not run", (self.out / "NOTES.md").read_text())
@@ -590,7 +591,8 @@ class MainTest(FakeRun):
         with self._patched(plan), mock.patch.object(run_battery, "missing_reason",
                                                     return_value="script is missing"):
             code = run_battery.main(["--profile", "profiles/example.toml", "--out", str(self.out),
-                                     "--skip-preflight", "--legs", "math500"])
+                                     "--skip-preflight", "--skip-loop-probe",
+                                     "--legs", "math500"])
         self.assertEqual(code, 0)
         self.assertTrue((self.out / "MANIFEST.json").is_file())
 
@@ -641,14 +643,90 @@ class StatusAndDetachTest(FakeRun):
 class BehaviorGateTest(FakeRun):
     """The gate runs wiring, then behavior, then the canary, and stops at the first failure."""
 
-    def run_gate(self, plan, **changes):
+    def run_gate(self, plan, probe=None, **changes):
+        """The gate with the wiring stubbed and the loop probe answering `probe` (passing)."""
         fixture = (fixtures.RICH, fixtures.SERVER, fixtures.PILOT)
-        args = self.args(skip_preflight=False, skip_canary=False, canary_items=3, plan=None,
-                         judge_model="", judge_endpoint="", **changes)
+        settings = dict(skip_preflight=False, skip_canary=False, skip_loop_probe=False,
+                        canary_items=3, plan=None, judge_model="", judge_endpoint="")
+        args = self.args(**{**settings, **changes})
         wiring = [run_battery.preflight.Check("endpoint", True, "answered")]
+        verdict = probe or run_battery.behavior.Outcome(True, "14 prompts stopped on their own")
         with mock.patch.object(run_battery.preflight, "run_preflight", return_value=wiring), \
-                mock.patch.object(run_battery.preflight, "write_preflight"):
+                mock.patch.object(run_battery.preflight, "write_preflight"), \
+                mock.patch.object(run_battery.loop_probe, "loop_probe",
+                                  return_value=verdict) as asked:
+            self.probe_call = asked
             return run_battery.gate(plan, args, fixture, str(self.root))
+
+    def test_a_model_that_loops_blocks_before_any_canary_runs(self):
+        plan = fixtures.plan(fixtures.FITS, selected=("math500",))
+        looped = run_battery.behavior.Outcome(False, "2 of 3 probe prompts failed")
+        with mock.patch.object(run_battery, "canary_checks") as canary:
+            checks = self.run_gate(plan, probe=looped)
+        self.assertEqual([check.name for check in run_battery.preflight.blocked(checks)],
+                         ["loop_probe"])
+        canary.assert_not_called()
+
+    def test_the_probe_runs_at_the_cap_and_thinking_the_plan_gives_the_legs(self):
+        plan = fixtures.plan(fixtures.FITS, selected=("math500", "ifeval"))
+        with mock.patch.object(run_battery, "canary_checks", return_value=[]):
+            self.run_gate(plan)
+        sent = self.probe_call.call_args.args[0]
+        planned = plan.legs[0]
+        self.assertEqual((sent.cap, sent.thinking), (planned.cap, planned.thinking))
+        self.assertEqual(sent.temperature, run_battery.harness.DEFAULT_TEMPERATURE)
+        self.assertEqual(sent.model, plan.model)
+
+    def test_a_plan_that_mixes_thinking_modes_probes_each_mode(self):
+        plan = fixtures.plan(fixtures.FITS, selected=("math500", "ifeval"))
+        legs = [replace(plan.legs[0], thinking="on"), replace(plan.legs[1], thinking="off")]
+        plan = replace(plan, legs=tuple(legs))
+        with mock.patch.object(run_battery, "canary_checks", return_value=[]):
+            self.run_gate(plan)
+        modes = sorted(call.args[0].thinking for call in self.probe_call.call_args_list)
+        self.assertEqual(modes, ["off", "on"])
+
+    def test_a_plan_with_no_thinking_switch_still_probes_once(self):
+        plan = fixtures.plan(fixtures.FITS, selected=("math500",))
+        plan = replace(plan, legs=tuple(replace(leg, thinking="") for leg in plan.legs))
+        with mock.patch.object(run_battery, "canary_checks", return_value=[]):
+            self.run_gate(plan)
+        self.assertEqual(self.probe_call.call_count, 1)
+
+    def test_the_profiles_vendor_sampling_is_passed_for_the_cross_check(self):
+        plan = fixtures.plan(fixtures.FITS, selected=("math500",))
+        vendor = run_battery.loop_probe.Sampling(temperature=1.0, top_p=0.95)
+        with mock.patch.object(run_battery, "canary_checks", return_value=[]), \
+                mock.patch.object(run_battery.loop_probe, "load_vendor_sampling",
+                                  return_value=vendor):
+            self.run_gate(plan)
+        self.assertEqual(self.probe_call.call_args.kwargs["vendor"], vendor)
+
+    def test_skipping_the_probe_is_recorded_and_does_not_block(self):
+        plan = fixtures.plan(fixtures.FITS, selected=("math500",))
+        with mock.patch.object(run_battery, "canary_checks", return_value=[]):
+            checks = self.run_gate(plan, skip_loop_probe=True)
+        self.probe_call.assert_not_called()
+        skipped = [check for check in checks if check.name == "loop_probe"]
+        self.assertEqual(len(skipped), 1)
+        self.assertFalse(skipped[0].ok)
+        self.assertFalse(run_battery.preflight.blocked(checks))
+
+    def test_skip_preflight_does_not_skip_the_probe(self):
+        plan = fixtures.plan(fixtures.FITS, selected=("math500",))
+        looped = run_battery.behavior.Outcome(False, "looped")
+        with mock.patch.object(run_battery, "canary_checks", return_value=[]):
+            checks = self.run_gate(plan, probe=looped, skip_preflight=True)
+        self.assertIn("loop_probe", [c.name for c in run_battery.preflight.blocked(checks)])
+
+    def test_a_standard_the_legs_do_not_follow_blocks(self):
+        plan = fixtures.plan(fixtures.FITS, selected=("math500",))
+        with mock.patch.object(run_battery, "canary_checks", return_value=[]), \
+                mock.patch.object(run_battery, "load_toml",
+                                  return_value={"sampling": {"temperature": 0.6}}):
+            checks = self.run_gate(plan)
+        self.assertEqual([c.name for c in run_battery.preflight.blocked(checks)], ["sampling"])
+        self.probe_call.assert_not_called()
 
     def test_a_failing_tool_round_trip_blocks_before_any_canary_runs(self):
         plan = fixtures.plan(fixtures.FITS, selected=("toolbench",))

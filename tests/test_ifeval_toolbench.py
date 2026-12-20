@@ -141,6 +141,26 @@ class ReportParseTest(unittest.TestCase):
         self.assertEqual(tally.tokens, 250061)
         self.assertEqual(extra["instruction_accuracy"], "3/4")
 
+    def test_a_report_cannot_say_whether_replies_were_cut_off(self):
+        tally, _extra = adapter.parse_report(REPORT)
+        self.assertFalse(tally.loops_measured)
+
+    def test_the_toolbench_envelope_cannot_either(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "t.json")
+            with open(path, "w") as handle:
+                json.dump(ENVELOPE, handle)
+            tally, _extra = adapter.parse_toolbench(path)
+        self.assertFalse(tally.loops_measured)
+
+    def test_a_leg_that_dies_before_parsing_does_not_report_a_zero_either(self):
+        with tempfile.TemporaryDirectory() as folder:
+            args = LegArgs(model="m", endpoint="http://127.0.0.1:9/v1", output_dir=folder)
+            with mock.patch.object(adapter, "run_cli", return_value=(1, "boom")):
+                block = adapter.run_leg("ifeval", args, "tool-eval-bench")
+        self.assertIsNone(block["cap_hits"])
+        self.assertIsNone(block["runaway"])
+
     def test_a_report_without_the_accuracy_line_is_rejected(self):
         with self.assertRaises(ValueError):
             adapter.parse_report("# empty report\n")

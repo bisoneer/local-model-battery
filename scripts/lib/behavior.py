@@ -160,6 +160,12 @@ def canary_verdict(block: dict | None, last_error: str = "", killed: bool = Fals
                               f"to run: {first[:160]}")
     if block.get("timeout_hits"):
         return Outcome(False, f"{block['timeout_hits']} items hit the per-item timeout")
+    # A leg that does not measure these writes None; only a real count is judged. On a few
+    # items any cut-off reply is more than the tolerated share: the full leg would read a floor.
+    for key, what in (("cap_hits", "cap cut a reply short"), ("runaway", "reply ran away")):
+        if block.get(key):
+            return Outcome(False, f"{block[key]} of {block.get('items', 0)} items: {what} "
+                                  f"({key}); the full leg would score a floor, not the model")
     counted = block.get("items", 0) if block.get("leg") in COUNT_ONLY_LEGS else block.get("scored", 0)
     if not counted:
         return Outcome(False, "scored no items")

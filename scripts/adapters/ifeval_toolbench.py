@@ -80,7 +80,7 @@ def parse_toolbench(path: str) -> tuple[Tally, dict]:
     envelope = json.loads(Path(path).read_text())
     if "scores" not in envelope:
         raise ValueError(f"the run did not complete: {envelope.get('error', envelope)}")
-    tally = Tally()
+    tally = Tally(loops_measured=False)
     for result in envelope["scores"].get("scenario_results", []):
         kind = result.get("failure_kind")
         if kind == "timeout":
@@ -121,7 +121,7 @@ def parse_report(text: str) -> tuple[Tally, dict]:
     if prompt is None:
         raise ValueError("the report has no prompt accuracy line")
     tally = Tally(items=int(prompt.group(2)), scored=int(prompt.group(2)),
-                  correct=int(prompt.group(1)))
+                  correct=int(prompt.group(1)), loops_measured=False)
     extra: dict = {}
     instruction = INSTRUCTION_ACCURACY.search(text)
     if instruction:
@@ -160,7 +160,7 @@ def run_leg(leg: str, args: LegArgs, cli: str) -> dict:
                 raise ValueError(f"no report under {args.output_dir}/runs (exit {code})")
             tally, extra = parse_report(Path(report).read_text())
     except (OSError, ValueError, json.JSONDecodeError) as exc:
-        tally = Tally(items=1, failed=1, errors=[str(exc)])
+        tally = Tally(items=1, failed=1, errors=[str(exc)], loops_measured=False)
         if tail:
             tally.errors.append(tail.strip().splitlines()[-1])
         return finish(leg, args, tally, extra={"command": " ".join(command)})

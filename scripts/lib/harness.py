@@ -154,6 +154,9 @@ class Tally:
     seconds: float = 0.0
     errors: list[str] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
+    # False when the leg only reads a finished report and never sees a reply's finish
+    # reason: cap_hits and runaway are then unknown, and a 0 would read as "none".
+    loops_measured: bool = True
 
     @property
     def tps(self) -> float:
@@ -215,8 +218,8 @@ class Tally:
             "correct": self.correct,
             "score_pct": round(self.accuracy * 100, 1),
             "tps": round(self.tps, 1),
-            "cap_hits": self.cap_hits,
-            "runaway": self.runaway,
+            "cap_hits": self.cap_hits if self.loops_measured else None,
+            "runaway": self.runaway if self.loops_measured else None,
             "timeout_hits": self.timeout_hits,
             "failed": self.failed,
             "tokens": self.tokens,
@@ -236,6 +239,11 @@ class Tally:
         if extra:
             block.update(extra)
         return block
+
+
+def _count(value: object) -> str:
+    """A counter, or n/a when the leg never looked."""
+    return str(value) if isinstance(value, int) else "n/a"
 
 
 def result_path(leg_id: str, args: LegArgs) -> str:
@@ -321,8 +329,8 @@ def finish(leg_id: str, args: LegArgs, tally: Tally, extra: dict | None = None) 
         handle.write("\n")
     print("\n" + "=" * 50)
     print(f"{leg_id} [{args.model}] {block['status']}: {block['correct']}/{block['scored']}"
-          f" ({block['score_pct']}%)  {block['tps']} tok/s  cap hits {block['cap_hits']}"
-          f"  runaway {block['runaway']}  timeouts {block['timeout_hits']}")
+          f" ({block['score_pct']}%)  {block['tps']} tok/s  cap hits {_count(block['cap_hits'])}"
+          f"  runaway {_count(block['runaway'])}  timeouts {block['timeout_hits']}")
     print("=" * 50, flush=True)
     print("@@RESULT " + json.dumps(block), flush=True)
     return block

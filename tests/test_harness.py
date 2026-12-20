@@ -105,6 +105,17 @@ class TallyTest(unittest.TestCase):
         self.assertEqual(tally.scored, 1)
         self.assertEqual(tally.status(), "pass")
 
+    def test_a_leg_that_never_sees_replies_reports_cap_hits_as_unmeasured_not_zero(self):
+        tally = Tally(items=3, scored=3, correct=1, loops_measured=False)
+        block = tally.to_result("ifeval", LegArgs(model="m", endpoint="x", output_dir="o"))
+        self.assertIsNone(block["cap_hits"])
+        self.assertIsNone(block["runaway"])
+        self.assertEqual(block["timeout_hits"], 0)
+
+    def test_a_leg_that_sees_replies_still_reports_a_real_zero(self):
+        block = Tally(items=3, scored=3).to_result("math500", LegArgs(model="m", endpoint="x", output_dir="o"))
+        self.assertEqual((block["cap_hits"], block["runaway"]), (0, 0))
+
     def test_a_loop_makes_the_run_partial(self):
         tally = Tally()
         tally.record(answer(LOOP), correct=False)

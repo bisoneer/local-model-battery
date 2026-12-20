@@ -125,6 +125,20 @@ class CanaryVerdict(unittest.TestCase):
     def test_item_timeouts_fail(self):
         self.assertFalse(behavior.canary_verdict({**self.GOOD, "timeout_hits": 1}).ok)
 
+    def test_a_canary_the_cap_cut_short_fails(self):
+        outcome = behavior.canary_verdict({**self.GOOD, "cap_hits": 1})
+        self.assertFalse(outcome.ok)
+        self.assertIn("cap", outcome.detail)
+
+    def test_a_runaway_in_the_canary_fails(self):
+        outcome = behavior.canary_verdict({**self.GOOD, "runaway": 1})
+        self.assertFalse(outcome.ok)
+        self.assertIn("runaway", outcome.detail)
+
+    def test_a_leg_that_does_not_measure_cap_hits_is_not_failed_for_them(self):
+        block = {**self.GOOD, "cap_hits": None, "runaway": None}
+        self.assertTrue(behavior.canary_verdict(block).ok)
+
     def test_a_stalled_leg_fails(self):
         block = {"leg": "lcb", "status": "stalled", "reason": "no case in 15 minutes"}
         self.assertFalse(behavior.canary_verdict(block).ok)
